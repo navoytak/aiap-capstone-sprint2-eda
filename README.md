@@ -77,10 +77,35 @@ capture it natively.
 3. Interpretability outputs (coefficients, SHAP) get the synthetic-data inversion caveat.
 4. Activity score documented as a latent standardised variable.
 
+## Sprint 3 — preprocessing pipeline ([src/preprocessing.py](src/preprocessing.py), [main.py](main.py))
+
+The EDA conclusions above map one-to-one onto pipeline decisions:
+
+| EDA finding | Pipeline decision |
+|---|---|
+| 0 missing, 0 duplicates | Median/mode `SimpleImputer` kept anyway — defensive, so messier data won't crash the pipeline |
+| `family_history` binary Present/Absent | `OneHotEncoder(drop="if_binary")` — generalises if categories ever grow |
+| LR/kNN need scale; trees don't | `StandardScaler` behind a `scale_numeric` flag, default on |
+| 3 age > 100, 2 glucose < 50 floor | `range_check` **warns and keeps** — plausible artefacts, doubling as a data-quality audit |
+| 15% prevalence | `train_test_split(stratify=y, test_size=0.2, random_state=42)` — every split keeps the ratio |
+| Leakage rule (Sprint 1, Kaufman 2012) | Preprocessor fitted on train only; test is `.transform()`-ed, never re-fitted |
+
+`main.py` runs the whole stage and prints an audit trail (rows/columns, missing counts
+before imputation, each range warning with the offending value, encoded/scaled column
+lists, output matrix shapes, and both splits' positive rates to prove stratification).
+
+```bash
+python main.py synthetic_data_281.csv
+```
+
+Sprint 4 will `from src.preprocessing import load_and_split` — same functions, no
+re-implementation, so the train/test contract stays identical across sprints.
+
 ## Reproduce
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate   # Python 3.11
 pip install -r requirements.txt
 jupyter nbconvert --to notebook --execute --inplace eda.ipynb
+python main.py synthetic_data_281.csv
 ```
