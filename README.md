@@ -101,11 +101,66 @@ python main.py synthetic_data_281.csv
 Sprint 4 will `from src.preprocessing import load_and_split` — same functions, no
 re-implementation, so the train/test contract stays identical across sprints.
 
+### Sprint 3 revision — making the pipeline defensive
+
+The first evaluation asked for four things: an explicit input schema, a configurable
+outlier treatment, an automated test suite, and reproducibility checks. All four are in.
+
+**1. Explicit schema (`EXPECTED_COLUMNS`, `validate_schema`).** The contract is a
+declared list of six numeric features, one categorical feature and the target — no longer
+inferred from whatever dtypes arrive. `build_pipeline` selects columns by role, so a
+renamed or reordered frame can no longer silently produce a different matrix. Checks, in
+order: non-empty frame → no duplicate column names → every required column present →
+numeric columns actually parse as numbers → categorical levels reported if outside the
+training set → target holds only `Negative`/`Positive`. Every failure raises `SchemaError`
+with the offending column named. Extra columns are dropped. Training and inference go
+through the same call (`require_target=False` for serving frames), which is what keeps
+the feature layout identical at both times.
+
+**2. Configurable outliers (`outlier_mode`).** The range check still records every
+out-of-bounds value. What happens next is now a choice rather than a hard-coded `keep`:
+
+| mode | behaviour | rows | reproducible because |
+|---|---|---|---|
+| `keep` (default) | values pass through, warning only — the EDA decision | 1000 | nothing is modified |
+| `clip` | values clamped to the fixed clinical bound they violate | 1000 | bounds are constants, not fitted statistics |
+| `drop` | rows with any out-of-bounds value removed | 991 | deterministic mask over fixed bounds |
+
+The default is unchanged so Sprint 4 can treat `clip`/`drop` as a sensitivity axis
+without touching training code.
+
+**3. Automated tests ([tests/test_preprocessing.py](tests/test_preprocessing.py), 42 tests).**
+The edge cases named in the report, each as its own test: missing values introduced into
+every column (output has no NaN), an unseen category at inference time (encoded all-zero,
+never as the positive class), an all-`NaN` categorical column, a single-row inference
+frame, missing file, each of the 8 columns dropped one at a time, a duplicated column,
+a non-numeric value in a numeric column, numeric values arriving as text, an unknown
+target label, a missing target value, an empty frame, and a non-DataFrame. Plus leakage
+and reproducibility: the scaler's fitted means equal the *train* means and differ from
+the *test* means; two independent `load_and_split` calls return identical splits;
+`transform` is idempotent; all three outlier modes obey their bounds.
+
+**4. Reproducibility checks (`--repeat`).** `main.py` runs split + transform N times and
+fails (exit 1) if any shape, feature name or matrix value differs between runs.
+
+```bash
+python -m pytest tests -q                             # 42 passed
+python main.py synthetic_data_281.csv                 # keep, 3 reproducibility runs
+python main.py synthetic_data_281.csv --outliers clip --repeat 5
+python main.py --outliers drop
+```
+
+The audit trail now also reports the outlier mode, how many values were clipped or rows
+dropped, a no-NaN assertion on the transformed output, and an inference-time check
+(a frame with no target column plus an extra column must map onto the same matrix as
+the training path).
+
 ## Reproduce
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate   # Python 3.11
 pip install -r requirements.txt
 jupyter nbconvert --to notebook --execute --inplace eda.ipynb
+python -m pytest tests -q
 python main.py synthetic_data_281.csv
 ```
