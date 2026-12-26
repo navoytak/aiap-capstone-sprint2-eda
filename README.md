@@ -155,7 +155,117 @@ dropped, a no-NaN assertion on the transformed output, and an inference-time che
 (a frame with no target column plus an extra column must map onto the same matrix as
 the training path).
 
-## Reproduce
+## Sprint 4 — baseline models ([src/model_training.py](src/model_training.py))
+
+The same `load_and_split` and `build_pipeline` from Sprint 3 feed the models, so the
+train/test contract did not change between sprints. Each estimator sits behind the
+unfitted preprocessor inside one `Pipeline`, which means cross-validation refits the
+preprocessor in every fold and no test-set statistic reaches training.
+
+```bash
+python -m src.model_training synthetic_data_281.csv     # writes reports/
+python -m src.model_training --outliers clip --folds 10
+```
+
+### What was compared
+
+The course's three classifiers (M4 §2.2) with their defaults untouched — tuning is
+Sprint 5's job, this pass establishes the starting point — plus a stratified dummy as
+the chance reference. Logistic regression and kNN get standardised features; the tree
+does not, because splits are scale-invariant.
+
+### Results
+
+**5-fold stratified CV on the 800 training rows** (mean ± std):
+
+| Model | PR-AUC | ROC-AUC | Recall | Precision | Accuracy |
+|---|---|---|---|---|---|
+| **Logistic regression** | **0.704 ± 0.079** | 0.914 ± 0.023 | 0.508 | 0.767 | 0.901 |
+| kNN (k=5) | 0.484 ± 0.086 | 0.808 ± 0.035 | 0.317 | 0.673 | 0.874 |
+| Decision tree (fully grown) | 0.291 ± 0.043 | 0.680 ± 0.042 | 0.458 | 0.454 | 0.835 |
+| Dummy (stratified chance) | 0.148 ± 0.004 | 0.475 ± 0.029 | 0.108 | 0.108 | 0.733 |
+
+**Hold-out (200 rows, 30 positive), threshold 0.5:**
+
+| Model | PR-AUC | ROC-AUC | TP | FP | FN | TN |
+|---|---|---|---|---|---|---|
+| Logistic regression | 0.728 | 0.949 | 13 | 6 | 17 | 164 |
+| kNN | 0.495 | 0.806 | 9 | 5 | 21 | 165 |
+| Decision tree | 0.364 | 0.728 | 16 | 13 | 14 | 157 |
+| Dummy | 0.152 | 0.507 | 5 | 26 | 25 | 144 |
+
+### What the numbers say
+
+1. **Logistic regression is the baseline to beat.** PR-AUC 0.70 against a 0.15
+   no-skill line. It beats kNN in all five folds, by at least 0.14 each time (fold
+   scores 0.61–0.79 vs 0.40–0.62); the mean gap is 0.22 against a pooled standard
+   deviation of 0.12, so the ranking is solid but the size of the lead is not
+   pinned down tightly. The data is largely linearly separable — expected, since a
+   synthetic generator produced it from smooth feature relationships.
+
+2. **The dummy sits exactly on prevalence (0.148 ≈ 0.150).** That is the check that
+   the primary metric is wired correctly: PR-AUC for a random scorer equals the
+   positive rate, nothing more.
+
+3. **The fully grown tree overfits badly.** Its hold-out ROC-AUC of 0.73 is far
+   below logistic regression's 0.95 even though it has the highest recall at 0.5.
+   That is the classic signature of a high-variance model on 800 rows — and a
+   clear target for Sprint 5: pruning, a minimum leaf size, or an ensemble.
+
+4. **Accuracy hides the problem.** The dummy scores 0.733 and logistic regression
+   0.885; the gap looks small, while PR-AUC goes 0.15 → 0.73. This is why PR-AUC is
+   the headline and accuracy is reported only as context.
+
+5. **The threshold matters as much as the model.** At 0.5, logistic regression
+   catches 13 of 30 diabetics. The F2-optimal cut-off (0.141, chosen on out-of-fold
+   training predictions so the test set stayed untouched) catches 29 of 30, at the
+   cost of 26 false alarms among 170 non-diabetics. For a screening task that trade
+   is the one the EDA called for (recall weighted over precision); for a
+   confirmatory test it would be the wrong one. The cut-off is a deployment
+   decision, not a modelling result.
+
+6. **Interpretability carries the synthetic-data caveat.** Fasting glucose is by far
+   the most important feature (permutation importance 0.43 on PR-AUC, the next
+   feature 0.09) — with a *negative* coefficient: lower glucose, higher predicted
+   risk. Family history is second, positive, and clinically the right direction.
+   This reproduces the direction inversion found in the EDA, so the coefficients
+   describe the generator, not a risk factor. Age has no measurable importance
+   (−0.0002 ± 0.004). Note the ranking agrees with the coefficients: glucose first
+   by a wide margin in both, family history second.
+
+### Tests ([tests/test_model_training.py](tests/test_model_training.py), 21 tests)
+
+Leakage gets the most attention: the scaler's fitted means must differ between a
+train-only fit and a train+test fit (if they did not, the test would be passing
+vacuously), and replaying the CV folds by hand must reproduce every out-of-fold
+probability. Then the checks that keep the report honest: the dummy lands on
+prevalence, logistic regression beats chance by a wide margin, results sort by the
+primary metric, confusion-matrix counts reconcile with the labelled totals and the
+recall value, an unseen category at prediction time does not crash, and the whole
+run is reproducible. The threshold search is tested against its two failure modes —
+two-point probabilities and an all-positive answer — both of which fell back to 0.5
+while the function was being written.
+
+```bash
+python -m pytest tests -q        # 63 passed (42 preprocessing + 21 modelling)
+```
+
+Artefacts land in `reports/`: `cv_results.csv`, `holdout_default.csv`,
+`holdout_f2_threshold.csv`, `logreg_coefficients.csv`,
+`logreg_permutation_importance.csv`, `baseline_curves.png`.
+
+### Open items for Sprint 5
+
+- Class imbalance is untouched so far (no resampling, no `class_weight`). The
+  threshold move above already recovers recall without resynthesising minority
+  rows; whether `class_weight="balanced"` or SMOTE adds anything on top is an
+  experiment for the tuning sprint.
+- The single hold-out set is thin: 30 positives, so every recall figure moves by
+  about 3 percentage points per row. Re-splitting with five other random seeds puts
+  logistic regression's hold-out PR-AUC anywhere from 0.68 to 0.81 (recall at 0.5
+  from 0.33 to 0.60). The 5-fold CV figure is the steadier number to quote; Sprint 5
+  should move to repeated stratified CV for the same reason.
+- One comparison is missing that the course teaches: a *pruned* tree.
 
 ```bash
 python -m venv .venv && .venv/Scripts/activate   # Python 3.11
@@ -163,4 +273,5 @@ pip install -r requirements.txt
 jupyter nbconvert --to notebook --execute --inplace eda.ipynb
 python -m pytest tests -q
 python main.py synthetic_data_281.csv
+python -m src.model_training synthetic_data_281.csv
 ```
